@@ -1,0 +1,880 @@
+/**
+ * Main Agent Controller
+ * 
+ * HTTP endpoint for interacting with the Main Coordinator Agent.
+ * This is the primary entry point for users to send queries that may
+ * involve one or multiple specialized agents.
+ * 
+ * Includes:
+ * - Streaming query processing with SSE
+ * - Confirmation flow for sensitive actions
+ * - Confirm/Cancel action endpoints
+ * - Artifact memory management
+ * - Long-term memory integration
+ */
+
+const express = require('express');
+const MainAgent = require('./mainAgent');
+const confirmationStore = require('./confirmationStore');
+const { authenticateToken } = require('../middleware/auth');
+
+// Artifact Memory imports
+const { 
+    listArtifacts, 
+    getArtifacts, 
+    clearArtifacts 
+} = require('../utils/artifactMemory');
+
+// Long-term Memory imports
+const {
+    addMemory,
+    MEMORY_CONFIG,
+    SOURCE_APPS
+} = require('../memory/memoryService');
+
+// Chat History imports
+const chatData = require('../chat/chatData');
+
+const router = express.Router();
+
+// Initialize the Main Coordinator Agent
+const mainAgent = new MainAgent();
+
+/**
+ * Determine if an exchange should be automatically stored in long-term memory
+ * Based on heuristics about the exchange content and type
+ * 
+ * @param {string} query - User's query
+ * @param {string} response - Assistant's response
+ * @param {string[]} agentsUsed - List of agents used
+ * @returns {boolean} - Whether to auto-store
+ */
+function shouldAutoStoreMemory(query, response, agentsUsed) {
+  // Skip if auto-store is disabled in config
+  if (!MEMORY_CONFIG.AUTO_STORE_ENABLED) {
+    return false;
+  }
+  
+  // Skip if response is too short (likely an error or trivial response)
+  if (!response || response.length < MEMORY_CONFIG.MIN_CONTENT_LENGTH) {
+    return false;
+  }
+  
+  // Skip if query is too short (likely a follow-up or clarification)
+  if (!query || query.length < 10) {
+    return false;
+  }
+  
+  const lowerQuery = query.toLowerCase();
+  const lowerResponse = response.toLowerCase();
+  
+  // Auto-store if multiple agents were used (cross-app context)
+  if (agentsUsed && agentsUsed.length > 1) {
+    return true;
+  }
+  
+  // Auto-store if it contains user preference indicators
+  const preferenceIndicators = [
+    'i prefer', 'i like', 'i always', 'i usually', 'i never',
+    'my favorite', 'my default', 'i want to', 'remind me',
+    'i work', 'my job', 'my role', 'my team', 'my manager',
+    'my timezone', 'my calendar', 'my email'
+  ];
+  if (preferenceIndicators.some(ind => lowerQuery.includes(ind))) {
+    return true;
+  }
+  
+  // Auto-store if it's a task creation/completion
+  const taskIndicators = [
+    'created', 'scheduled', 'sent', 'added', 'updated',
+    'form', 'document', 'spreadsheet', 'event', 'meeting',
+    'email', 'repository', 'issue', 'pull request'
+  ];
+  if (taskIndicators.filter(ind => lowerResponse.includes(ind)).length >= 2) {
+    return true;
+  }
+  
+  // Auto-store if response contains important links or IDs
+  if (lowerResponse.includes('docs.google.com') || 
+      lowerResponse.includes('github.com') ||
+      lowerResponse.includes('meet.google.com') ||
+      lowerResponse.includes('formid') ||
+      lowerResponse.includes('documentid') ||
+      lowerResponse.includes('eventid')) {
+    return true;
+  }
+  
+  // Don't auto-store by default
+  return false;
+}
+
+/**
+ * POST /agent/query/stream
+ * Process natural language queries with streaming response
+ * 
+ * Request body:
+ * {
+ *   "query": "schedule a meeting tomorrow and create a document for it",
+ *   "conversationHistory": [], // optional
+ *   "conversationId": "uuid" // optional - for artifact memory
+ *   "addToMemory": boolean // optional - whether to auto-store this exchange in long-term memory
+ * }
+ * 
+ * Response: Server-Sent Events (SSE) stream
+ */
+router.post('/query/stream', authenticateToken, async (req, res) => {
+  try {
+    const { query, conversationHistory, conversationId, addToMemory, userLocation, chatId } = req.body;
+    const userId = req.user.id;
+
+    // Validate input
+    if (!query || typeof query !== 'string' || query.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Query is required and must be a non-empty string',
+      });
+    }
+
+    console.log(`[MainAgentController] User ${userId} streaming query: "${query}"`);
+    if (conversationId) {
+      console.log(`[MainAgentController] Conversation ID: ${conversationId}`);
+    }
+    if (chatId) {
+      console.log(`[MainAgentController] Chat ID (Session ID): ${chatId}`);
+    }
+    if (addToMemory) {
+      console.log(`[MainAgentController] Auto-store to memory: enabled`);
+    }
+    if (userLocation) {
+      console.log(`[MainAgentController] User location provided: ${userLocation.lat}, ${userLocation.lng}`);
+    }
+
+    // Retrieve full chat history from database if chatId is provided
+    let fullChatHistory = conversationHistory || [];
+    if (chatId) {
+      try {
+        console.log(`[MainAgentController] 💬 Retrieving full chat history from database for chatId: ${chatId}`);
+        const chatSession = await chatData.getChatSession(chatId, userId);
+        if (chatSession && chatSession.messages) {
+          fullChatHistory = chatSession.messages;
+          console.log(`[MainAgentController] ✅ Retrieved ${fullChatHistory.length} messages from database`);
+        } else {
+          console.log(`[MainAgentController] ⚠️ No chat session found in database, using provided history`);
+        }
+      } catch (dbError) {
+        console.error(`[MainAgentController] ⚠️ Error retrieving chat history from database:`, dbError.message);
+        console.log(`[MainAgentController] ⚠️ Falling back to provided conversationHistory`);
+        // Continue with provided conversationHistory if database retrieval fails
+      }
+    }
+
+    // Set up SSE headers
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no'); // Disable buffering in nginx
+
+    // Send thinking indicator
+    res.write(`data: ${JSON.stringify({ type: 'thinking', status: 'start' })}\n\n`);
+
+    // Track the complete response for memory storage
+    let completeResponse = '';
+    let agentsUsed = [];
+
+    try {
+      // Process the query through the main agent with streaming
+      // Now includes conversationId for artifact memory and userLocation for Maps
+      // Uses fullChatHistory retrieved from database for complete conversation context
+      await mainAgent.processQueryWithStreaming(query, userId, { 
+        conversationHistory: fullChatHistory,  // Pass full chat history from database
+        conversationId,  // Pass conversationId for artifact memory
+        userLocation,  // Pass userLocation for Maps agent
+        chatId  // Pass chatId for reference
+      }, (chunk) => {
+        // Accumulate content chunks for memory storage
+        if (chunk.type === 'content' && chunk.text) {
+          completeResponse += chunk.text;
+        }
+        if (chunk.type === 'metadata' && chunk.agentsUsed) {
+          agentsUsed = chunk.agentsUsed;
+        }
+        
+        // Send each chunk to the client
+        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      });
+
+      // Auto-store to memory if enabled or if auto-store conditions are met
+      if (addToMemory || shouldAutoStoreMemory(query, completeResponse, agentsUsed)) {
+        try {
+          console.log(`[MainAgentController] 🧠 Auto-storing exchange to long-term memory...`);
+          
+          // Determine source app based on agents used
+          let sourceApp = SOURCE_APPS.CHAT;
+          if (agentsUsed.length === 1) {
+            const agentToSource = {
+              'gmail': SOURCE_APPS.GMAIL,
+              'github': SOURCE_APPS.GITHUB,
+              'calendar': SOURCE_APPS.CALENDAR,
+              'docs': SOURCE_APPS.DOCS,
+              'sheets': SOURCE_APPS.SHEETS,
+              'forms': SOURCE_APPS.FORMS,
+              'meet': SOURCE_APPS.MEET,
+              'flights': SOURCE_APPS.FLIGHTS
+            };
+            sourceApp = agentToSource[agentsUsed[0]] || SOURCE_APPS.CHAT;
+          } else if (agentsUsed.length > 1) {
+            sourceApp = SOURCE_APPS.MULTI_AGENT;
+          }
+          
+          const memoryResult = await addMemory({
+            userId,
+            userMessage: query,
+            assistantMessage: completeResponse,
+            sourceApp,
+            metadata: {
+              conversationId,
+              agentsUsed,
+              autoStored: !addToMemory // Mark if auto-stored vs user-requested
+            }
+          });
+          
+          if (memoryResult.success) {
+            console.log(`[MainAgentController] ✅ Memory stored: ${memoryResult.memoryId} (${memoryResult.memoryType})`);
+            // Send memory stored event to client
+            res.write(`data: ${JSON.stringify({ 
+              type: 'memory_stored', 
+              memoryId: memoryResult.memoryId,
+              memoryType: memoryResult.memoryType
+            })}\n\n`);
+          }
+        } catch (memoryError) {
+          console.error('[MainAgentController] ⚠️ Error storing memory:', memoryError.message);
+          // Don't fail the request if memory storage fails
+        }
+      }
+
+      // Send completion signal
+      res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+      res.end();
+
+    } catch (error) {
+      console.error('[MainAgentController] Streaming error:', error);
+      res.write(`data: ${JSON.stringify({ 
+        type: 'error', 
+        error: error.message || 'Failed to process query' 
+      })}\n\n`);
+      res.end();
+    }
+
+  } catch (error) {
+    console.error('[MainAgentController] Error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to process query',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * POST /agent/query
+ * Process natural language queries that may involve multiple services
+ * (Non-streaming version for backward compatibility)
+ * 
+ * Request body:
+ * {
+ *   "query": "schedule a meeting tomorrow and create a document for it",
+ *   "conversationHistory": [] // optional
+ * }
+ * 
+ * Response:
+ * {
+ *   "success": true,
+ *   "query": "schedule a meeting...",
+ *   "response": "I've scheduled a meeting...",
+ *   "agentsUsed": ["calendar", "docs"],
+ *   "toolsUsed": [...],
+ *   "analysis": {
+ *     "reasoning": "...",
+ *     "sequential": true
+ *   },
+ *   "processingTime": "1234ms",
+ *   "timestamp": "2025-01-01T00:00:00.000Z"
+ * }
+ */
+router.post('/query', authenticateToken, async (req, res) => {
+  try {
+    const { query, conversationHistory, chatId } = req.body;
+    const userId = req.user.id;
+
+    // Validate input
+    if (!query || typeof query !== 'string' || query.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Query is required and must be a non-empty string',
+        examples: [
+          "Schedule a meeting tomorrow at 2pm",
+          "Create a document and share it with my team",
+          "Show me my GitHub repositories and recent calendar events",
+          "Create a feedback form and a spreadsheet to track responses"
+        ]
+      });
+    }
+
+    console.log(`[MainAgentController] User ${userId} query: "${query}"`);
+    if (chatId) {
+      console.log(`[MainAgentController] Chat ID (Session ID): ${chatId}`);
+    }
+
+    // Retrieve full chat history from database if chatId is provided
+    let fullChatHistory = conversationHistory || [];
+    if (chatId) {
+      try {
+        console.log(`[MainAgentController] 💬 Retrieving full chat history from database for chatId: ${chatId}`);
+        const chatSession = await chatData.getChatSession(chatId, userId);
+        if (chatSession && chatSession.messages) {
+          fullChatHistory = chatSession.messages;
+          console.log(`[MainAgentController] ✅ Retrieved ${fullChatHistory.length} messages from database`);
+        } else {
+          console.log(`[MainAgentController] ⚠️ No chat session found in database, using provided history`);
+        }
+      } catch (dbError) {
+        console.error(`[MainAgentController] ⚠️ Error retrieving chat history from database:`, dbError.message);
+        console.log(`[MainAgentController] ⚠️ Falling back to provided conversationHistory`);
+        // Continue with provided conversationHistory if database retrieval fails
+      }
+    }
+
+    // Process the query through the main agent
+    const result = await mainAgent.processQuery(query, userId, { conversationHistory: fullChatHistory });
+
+    // Return the result
+    res.json(result);
+
+  } catch (error) {
+    console.error('[MainAgentController] Error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to process query',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * POST /agent/confirm-action
+ * Confirm and execute a pending action that requires user approval
+ * 
+ * Request body:
+ * {
+ *   "requestId": "uuid-of-pending-action"
+ * }
+ * 
+ * Response: Server-Sent Events (SSE) stream with execution result
+ */
+router.post('/confirm-action', authenticateToken, async (req, res) => {
+  try {
+    const { requestId } = req.body;
+    const userId = req.user.id;
+
+    // Validate input
+    if (!requestId || typeof requestId !== 'string') {
+      return res.status(400).json({
+        success: false,
+        error: 'requestId is required and must be a string'
+      });
+    }
+
+    console.log(`[MainAgentController] User ${userId} confirming action: ${requestId}`);
+
+    // Verify the pending action exists and belongs to this user
+    const pendingAction = confirmationStore.getPendingAction(requestId, userId);
+    if (!pendingAction) {
+      return res.status(404).json({
+        success: false,
+        error: 'Action not found, expired, or unauthorized',
+        message: 'The action you are trying to confirm is no longer available. It may have expired or been canceled.'
+      });
+    }
+
+    // Set up SSE headers for streaming response
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no'); // Disable nginx buffering
+
+    // Send thinking indicator
+    res.write(`data: ${JSON.stringify({ type: 'thinking', status: 'start' })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'status', message: 'Executing your confirmed action...' })}\n\n`);
+
+    try {
+      // Execute the confirmed action
+      const executionResult = await mainAgent.executeConfirmedAction(requestId, userId);
+
+      if (!executionResult.success) {
+        res.write(`data: ${JSON.stringify({ 
+          type: 'error', 
+          error: executionResult.error || 'Failed to execute action'
+        })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+        res.end();
+        return;
+      }
+
+      // Stream the response after successful execution
+      await mainAgent.streamConfirmedActionResponse(executionResult, (chunk) => {
+        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      });
+
+      // Check if there's a next action in the chain that needs confirmation
+      if (executionResult.nextConfirmation) {
+        console.log(`[MainAgentController] Sending next confirmation in chain: ${executionResult.nextConfirmation.toolName}`);
+        
+        // Send the next confirmation request
+        res.write(`data: ${JSON.stringify({ 
+          type: 'confirmation_request',
+          ...executionResult.nextConfirmation
+        })}\n\n`);
+      }
+
+      // Send completion signal
+      res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+      res.end();
+
+    } catch (error) {
+      console.error('[MainAgentController] Confirm action error:', error);
+      res.write(`data: ${JSON.stringify({ 
+        type: 'error', 
+        error: error.message || 'Failed to execute confirmed action'
+      })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+      res.end();
+    }
+
+  } catch (error) {
+    console.error('[MainAgentController] Confirm action setup error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to process confirmation',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * POST /agent/cancel-action
+ * Cancel a pending action that requires user approval
+ * 
+ * Request body:
+ * {
+ *   "requestId": "uuid-of-pending-action"
+ * }
+ * 
+ * Response:
+ * {
+ *   "success": true,
+ *   "message": "Action canceled...",
+ *   "canceledAction": {...}
+ * }
+ */
+router.post('/cancel-action', authenticateToken, async (req, res) => {
+  try {
+    const { requestId } = req.body;
+    const userId = req.user.id;
+
+    // Validate input
+    if (!requestId || typeof requestId !== 'string') {
+      return res.status(400).json({
+        success: false,
+        error: 'requestId is required and must be a string'
+      });
+    }
+
+    console.log(`[MainAgentController] User ${userId} canceling action: ${requestId}`);
+
+    // Cancel the pending action
+    const result = mainAgent.cancelPendingAction(requestId, userId);
+
+    if (!result.success) {
+      return res.status(404).json({
+        success: false,
+        error: result.error || 'Action not found',
+        message: 'The action you are trying to cancel is no longer available.'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: result.message,
+      canceledAction: result.canceledAction,
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('[MainAgentController] Cancel action error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to cancel action',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * GET /agent/pending-actions
+ * Get all pending actions for the current user
+ * 
+ * Response:
+ * {
+ *   "success": true,
+ *   "pendingActions": [...]
+ * }
+ */
+router.get('/pending-actions', authenticateToken, (req, res) => {
+  try {
+    const userId = req.user.id;
+    const pendingActions = confirmationStore.getUserPendingActions(userId);
+
+    res.json({
+      success: true,
+      pendingActions: pendingActions.map(action => ({
+        requestId: action.requestId,
+        toolName: action.toolName,
+        agentName: action.agentName,
+        previewContent: action.previewContent,
+        createdAt: action.createdAt,
+        expiresAt: action.expiresAt
+      })),
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('[MainAgentController] Get pending actions error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to retrieve pending actions',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * GET /agent/info
+ * Get information about the main agent and all available specialized agents
+ */
+router.get('/info', (req, res) => {
+  try {
+    const agentInfo = mainAgent.getAgentInfo();
+    
+    res.json({
+      success: true,
+      ...agentInfo,
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('[MainAgentController] Error getting agent info:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to retrieve agent information',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * GET /agent/examples
+ * Get example queries demonstrating single and multi-agent capabilities
+ */
+router.get('/examples', (req, res) => {
+  res.json({
+    success: true,
+    examples: {
+      singleAgent: {
+        calendar: [
+          "Schedule a team meeting tomorrow at 2pm",
+          "Show me my events for this week",
+          "Cancel my 3pm meeting today"
+        ],
+        docs: [
+          "Create a new document called 'Project Plan'",
+          "Add a heading 'Introduction' to my document",
+          "Share my document with john@example.com"
+        ],
+        forms: [
+          "Create a customer feedback form",
+          "Add a multiple choice question to my form",
+          "Show me the responses to my survey"
+        ],
+        github: [
+          "Show me my GitHub profile",
+          "List my repositories",
+          "Show recent commits in my main project"
+        ],
+        meet: [
+          "Create a new meeting space",
+          "Show me my recent meetings",
+          "Get details about my last meeting"
+        ],
+        sheets: [
+          "Create a new spreadsheet called 'Budget 2025'",
+          "Add data to cells A1 to C3",
+          "Format the header row as bold"
+        ]
+      },
+      multiAgent: [
+        {
+          query: "Schedule a meeting tomorrow and create a document for the agenda",
+          agents: ["calendar", "docs"],
+          description: "Creates both a calendar event and a document"
+        },
+        {
+          query: "Create a feedback form and a spreadsheet to track responses",
+          agents: ["forms", "sheets"],
+          description: "Sets up a form and a tracking spreadsheet"
+        },
+        {
+          query: "Show me my GitHub activity and upcoming calendar events",
+          agents: ["github", "calendar"],
+          description: "Retrieves information from multiple sources"
+        },
+        {
+          query: "Create a meeting, document the agenda, and share both",
+          agents: ["meet", "docs"],
+          description: "Multi-step workflow across services"
+        },
+        {
+          query: "Set up a project: create a GitHub repo, schedule kickoff meeting, and make a project doc",
+          agents: ["github", "calendar", "docs"],
+          description: "Complex multi-agent project setup"
+        }
+      ],
+      tips: [
+        "You can ask for multiple things in one query",
+        "The agent will automatically determine which services to use",
+        "Be specific about dates, times, and other details",
+        "You can reference previous items in your query",
+        "The agent handles both simple and complex multi-step requests"
+      ]
+    },
+    timestamp: new Date().toISOString()
+  });
+});
+
+/**
+ * GET /agent/health
+ * Health check for the main agent system
+ */
+router.get('/health', (req, res) => {
+  try {
+    const agentInfo = mainAgent.getAgentInfo();
+    const agentCount = Object.keys(agentInfo.specializedAgents).length;
+
+    res.json({
+      success: true,
+      status: 'healthy',
+      mainAgent: 'operational',
+      specializedAgents: {
+        count: agentCount,
+        available: Object.keys(agentInfo.specializedAgents)
+      },
+      capabilities: [
+        'Single agent queries',
+        'Multi agent coordination',
+        'Parallel execution',
+        'Sequential execution',
+        'Response aggregation'
+      ],
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('[MainAgentController] Health check error:', error);
+    res.status(500).json({
+      success: false,
+      status: 'unhealthy',
+      error: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * POST /agent/test
+ * Test endpoint for development - allows testing without authentication
+ * This should be disabled in production
+ */
+if (process.env.NODE_ENV === 'development') {
+  router.post('/test', async (req, res) => {
+    try {
+      const { query, userId, conversationHistory } = req.body;
+
+      if (!query || !userId) {
+        return res.status(400).json({
+          success: false,
+          error: 'Query and userId are required for testing',
+          example: {
+            query: "show me my calendar events",
+            userId: "test-user-id"
+          }
+        });
+      }
+
+      console.log(`[MainAgentController TEST] User ${userId} query: "${query}"`);
+
+      const result = await mainAgent.processQuery(query, userId, { conversationHistory });
+
+      res.json({
+        ...result,
+        testMode: true,
+        warning: 'This endpoint is only available in development mode'
+      });
+
+    } catch (error) {
+      console.error('[MainAgentController TEST] Error:', error);
+      res.status(500).json({
+        success: false,
+        error: 'Test query failed',
+        message: error.message,
+        timestamp: new Date().toISOString()
+      });
+    }
+  });
+}
+
+// ========== ARTIFACT MEMORY ENDPOINTS ==========
+
+/**
+ * GET /agent/artifacts/:conversationId
+ * Get all artifacts for a conversation
+ * 
+ * Response:
+ * {
+ *   "success": true,
+ *   "conversationId": "uuid",
+ *   "artifacts": [{ id, type, title, createdAt, createdAtFormatted }, ...]
+ * }
+ */
+router.get('/artifacts/:conversationId', authenticateToken, async (req, res) => {
+  try {
+    const { conversationId } = req.params;
+
+    if (!conversationId) {
+      return res.status(400).json({
+        success: false,
+        error: 'conversationId is required'
+      });
+    }
+
+    const artifacts = await listArtifacts(conversationId);
+
+    res.json({
+      success: true,
+      conversationId,
+      artifacts,
+      count: artifacts.length,
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('[MainAgentController] Get artifacts error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to retrieve artifacts',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * GET /agent/artifacts/:conversationId/full
+ * Get all artifacts with full data for a conversation
+ * 
+ * Response:
+ * {
+ *   "success": true,
+ *   "conversationId": "uuid",
+ *   "artifacts": [{ id, type, title, data, createdAt }, ...]
+ * }
+ */
+router.get('/artifacts/:conversationId/full', authenticateToken, async (req, res) => {
+  try {
+    const { conversationId } = req.params;
+
+    if (!conversationId) {
+      return res.status(400).json({
+        success: false,
+        error: 'conversationId is required'
+      });
+    }
+
+    const artifacts = await getArtifacts(conversationId);
+
+    res.json({
+      success: true,
+      conversationId,
+      artifacts,
+      count: artifacts.length,
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('[MainAgentController] Get full artifacts error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to retrieve artifacts',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+/**
+ * DELETE /agent/artifacts/:conversationId
+ * Clear all artifacts for a conversation
+ * 
+ * Response:
+ * {
+ *   "success": true,
+ *   "message": "Artifacts cleared"
+ * }
+ */
+router.delete('/artifacts/:conversationId', authenticateToken, async (req, res) => {
+  try {
+    const { conversationId } = req.params;
+
+    if (!conversationId) {
+      return res.status(400).json({
+        success: false,
+        error: 'conversationId is required'
+      });
+    }
+
+    await clearArtifacts(conversationId);
+
+    res.json({
+      success: true,
+      message: 'Artifacts cleared successfully',
+      conversationId,
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('[MainAgentController] Clear artifacts error:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to clear artifacts',
+      message: error.message,
+      timestamp: new Date().toISOString()
+    });
+  }
+});
+
+module.exports = router;
